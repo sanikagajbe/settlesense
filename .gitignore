@@ -1,0 +1,42 @@
+# Secrets and local settings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.phase3-temp/
+.coverage
+htmlcov/
+
+# JavaScript / frontend build output
+node_modules/
+dist/
+coverage/
+.vite/
+
+# Local databases, logs, and generated artifacts
+*.db
+*.sqlite3
+*.log
+ml/artifacts/
+ml/models/
+data/generated/
+
+# Editors and operating systems
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
