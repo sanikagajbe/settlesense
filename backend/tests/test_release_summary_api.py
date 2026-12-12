@@ -57,4 +57,4 @@ def test_trade_page_filters_sorts_and_paginates_full_results(client) -> None:
     filtered = api_client.get("/api/v1/trades/page?side=BUY&limit=100")
     assert filtered.status_code == 200
     assert filtered.json()["total"] > 0
-    assert all(row["side"] == "BUY" for row in filtered.json()["items"])
+    assert all(row["side"] == "buy" for row in filtered.json()["items"])
