@@ -442,7 +442,7 @@ def page_trades(
     if currency:
         filters.append(Trade.currency == currency.upper())
     if side:
-        filters.append(Trade.side == side.upper())
+        filters.append(Trade.side == side.lower())
     if filters:
         statement = statement.where(*filters)
         count_statement = count_statement.where(*filters)
