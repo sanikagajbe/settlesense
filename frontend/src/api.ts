@@ -7,6 +7,58 @@ export type Health = {
   authentication_required: boolean;
 };
 
+export type DashboardSummary = {
+  trades_total: number;
+  settled: number;
+  failed: number;
+  pending: number;
+  open_exceptions: number;
+  risk_distribution: Record<string, number>;
+  status_distribution: Record<string, number>;
+  exception_distribution: Record<string, number>;
+  notional_by_currency: Record<string, number>;
+  trade_count_by_currency: Record<string, number>;
+  high_risk_predictions: number;
+  simulation_only: boolean;
+};
+
+export type MonitoringSummary = {
+  database: string;
+  worker: string;
+  worker_last_heartbeat: string | null;
+  worker_processed_events: number;
+  worker_has_error: boolean;
+  kafka_configured: boolean;
+  outbox: {
+    pending: number;
+    published: number;
+    dead_letter: number;
+    publish_errors_recorded: number;
+  };
+  prediction_artifacts: Record<string, boolean>;
+  simulation_only: boolean;
+};
+
+export type CounterpartySummary = {
+  id: string;
+  name: string;
+  region: string;
+  trade_count: number;
+  settled_count: number;
+  failed_count: number;
+  open_exceptions: number;
+  settlement_rate: number | null;
+  simulation_only: boolean;
+};
+
+export type CounterpartyRelationship = {
+  id: string;
+  name: string;
+  region: string;
+  shared_instruments: string[];
+  shared_currencies: string[];
+};
+
 export type Trade = {
   id: string;
   counterparty_id: string;
@@ -22,6 +74,13 @@ export type Trade = {
   securities_available: string;
   status: string;
   scenario: string;
+};
+
+export type TradePage = {
+  items: Trade[];
+  total: number;
+  limit: number;
+  offset: number;
 };
 
 export type SettlementEvent = {
@@ -71,6 +130,7 @@ export type SimulationRequest = {
   count: number;
   seed: number;
   as_of_date?: string;
+  scenarios?: string[];
 };
 
 export type SimulationResponse = {

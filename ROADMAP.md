@@ -26,13 +26,13 @@ Build timestamp-safe prediction features and temporal evaluation, compare logist
 
 Build the React/TypeScript analyst interface, connect it to persisted backend data, implement analyst workflows and responsive states, and add an appropriate protected access mechanism.
 
-**Status:** completed. The responsive React/TypeScript analyst workspace connects to the simulation, trade, exception, risk, and health APIs. It supports simulation creation and progress, trade search/details/event history, persisted risk estimates and SHAP factors, exception investigation actions, health status, and optional bearer-token protection through `APP_ACCESS_TOKEN`. The live dashboard and risk-scoring flow were reviewed in the browser; frontend build and backend tests pass. Start it using `frontend/README.md` or `DEVELOPMENT.md`.
+**Status:** completed. The responsive React/TypeScript analyst workspace connects to simulation, trade, exception, risk, health, summary, monitoring, and counterparty APIs. It supports database-wide dashboard metrics, server-side trade search/filter/sort/pagination, trade details and event history, saved risk estimates and SHAP factors, persistent exception investigations, rule-based guidance, counterparty profiles, system monitoring, selectable simulation scenarios, and optional bearer-token protection through `APP_ACCESS_TOKEN`. Start it using `frontend/README.md` or `DEVELOPMENT.md`.
 
 ## Phase 5 — Testing, production deployment, GitHub, and final polish
 
 Run the requested test/evaluation suite, measure actual performance, guide GitHub publishing, verify current hosting costs and services, deploy only after explaining the concrete deployment and obtaining the user's approval, then verify the public system and complete handover documentation.
 
-**Status:** in progress. Ruff lint/format checks and the frontend production build pass. A local synthetic generation benchmark and current hosting comparison are recorded in `docs/PHASE5_RELEASE_READINESS.md`. The user selected GitHub-only (no hosting). A publishing guide is in `docs/GITHUB_PUBLISHING.md`; Git metadata is read-only in this session, so the initial commit must be made in the user's terminal. Repository visibility and license choice remain open. The full pytest run is blocked in this Windows execution environment while Starlette's `TestClient` starts its asyncio socket pair; the user's earlier local run passed 23 tests.
+**Status:** final local checks in progress. A GitHub Actions workflow, ER diagram, API reference, interview prep, release notes, and repository walkthrough are in place. The user selected GitHub-only (no hosting); the initial repository commit has been pushed to `origin/main`. Fine-tuning and production hosting remain intentionally deferred. The full test suite needs a final run in the user's normal Windows terminal because this execution environment previously blocked in Starlette's `TestClient` socket setup.
 
 ## Phase gates
 

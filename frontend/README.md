@@ -1,6 +1,6 @@
 # SettleSense analyst interface
 
-React, TypeScript, Vite, Tailwind CSS, Recharts, and Lucide power the local analyst workspace. It provides an overview, trade book, exception queue, simulation controls, audit history, and persisted risk assessment details.
+React, TypeScript, Vite, Tailwind CSS, Recharts, and Lucide power the local analyst workspace. It provides an overview, full-dataset trade search and paging, exception investigation, simulation controls, counterparty profiles, system monitoring, audit history, and persisted risk assessment details.
 
 ## Start it locally
 

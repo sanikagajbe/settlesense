@@ -30,7 +30,32 @@ flowchart LR
 
 Details and lifecycle diagrams are in [ARCHITECTURE.md](ARCHITECTURE.md). Local setup and commands are in [DEVELOPMENT.md](DEVELOPMENT.md).
 
-## Planned repository areas
+## Project references
+
+- [Five-phase roadmap](ROADMAP.md)
+- [API reference](docs/API_REFERENCE.md) and interactive local [Swagger page](http://127.0.0.1:8000/docs)
+- [Data model diagram](docs/ERD.md)
+- [Release readiness and known limitations](docs/PHASE5_RELEASE_READINESS.md)
+- [Interview preparation notes](docs/INTERVIEW_PREP.md)
+- [GitHub publishing guide](docs/GITHUB_PUBLISHING.md)
+
+## Run the website locally
+
+The browser app runs at `http://127.0.0.1:5173` after you start the local data services, API, worker, and frontend. Follow [DEVELOPMENT.md](DEVELOPMENT.md), including its Phase 4 section. The API is at `http://127.0.0.1:8000`; opening that address shows API documentation, not the analyst website.
+
+## What the app includes
+
+- An operations overview with database-wide trade, settlement, risk, and exception summaries.
+- A searchable trade book with server-side filters, sorting, and pagination across saved trades.
+- Trade detail with lifecycle events, point-in-time risk predictions, timestamps, and SHAP factors when local model artifacts are available.
+- An exception queue with evidence, investigation history, and persistent review/resolution actions. Guidance is rule-based; the optional fine-tuned language model experiment was deferred.
+- Counterparty profiles with settlement metrics and a synthetic relationship view based on shared instruments and currencies.
+- System monitoring for the database, worker heartbeat, event outbox, and local risk model artifacts.
+- A simulation lab with selectable synthetic scenarios and reproducible seeds.
+
+The relationship view is a synthetic overlap visualization, not a real exposure network. Monitoring reports configuration and local service state; it does not probe a hosted broker. The UI is a local app today and is not deployed as a public website.
+
+## Repository areas
 
 - `frontend/` — React, TypeScript, Vite, Tailwind CSS, and Recharts.
 - `backend/` — Python, FastAPI, Pydantic, SQLAlchemy, and Alembic.

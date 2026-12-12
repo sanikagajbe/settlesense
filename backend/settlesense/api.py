@@ -4,12 +4,13 @@ import os
 import secrets
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import func, select, text
+from sqlalchemy import case, func, select, text
 from sqlalchemy.orm import Session, joinedload
 
 from settlesense.config import settings
@@ -98,6 +99,158 @@ def health(session: Annotated[Session, Depends(get_session)]) -> dict[str, str |
         "simulation_only": True,
         "authentication_required": bool(settings.app_access_token),
     }
+
+
+@api.get("/dashboard/summary")
+def dashboard_summary(session: Annotated[Session, Depends(get_session)]) -> dict:
+    """Aggregate dashboard KPIs across the complete persisted synthetic dataset."""
+    trade_status = dict(
+        session.execute(select(Trade.status, func.count()).group_by(Trade.status)).all()
+    )
+    risk_distribution = dict(
+        session.execute(
+            select(RiskPrediction.risk_category, func.count()).group_by(
+                RiskPrediction.risk_category
+            )
+        ).all()
+    )
+    exception_distribution = dict(
+        session.execute(
+            select(ExceptionRecord.category, func.count()).group_by(ExceptionRecord.category)
+        ).all()
+    )
+    currency_totals = session.execute(
+        select(Trade.currency, func.sum(Trade.trade_value), func.count())
+        .group_by(Trade.currency)
+        .order_by(Trade.currency)
+    ).all()
+    return {
+        "trades_total": sum(trade_status.values()),
+        "settled": trade_status.get("settled", 0),
+        "failed": trade_status.get("failed", 0),
+        "pending": sum(
+            count for status, count in trade_status.items() if status not in {"settled", "failed"}
+        ),
+        "open_exceptions": session.scalar(
+            select(func.count())
+            .select_from(ExceptionRecord)
+            .where(ExceptionRecord.status == "open")
+        )
+        or 0,
+        "risk_distribution": risk_distribution,
+        "status_distribution": trade_status,
+        "exception_distribution": exception_distribution,
+        "notional_by_currency": {
+            currency: float(total or 0) for currency, total, _ in currency_totals
+        },
+        "trade_count_by_currency": {currency: count for currency, _, count in currency_totals},
+        "high_risk_predictions": risk_distribution.get("high", 0),
+        "simulation_only": True,
+    }
+
+
+@api.get("/monitoring/summary")
+def monitoring_summary(session: Annotated[Session, Depends(get_session)]) -> dict:
+    """Expose safe operational counters without returning raw infrastructure errors."""
+    try:
+        session.execute(text("SELECT 1"))
+        database_status = "ok"
+    except Exception:  # noqa: BLE001 - report availability without exposing driver details
+        database_status = "unavailable"
+
+    worker = session.get(WorkerHealth, "settlesense-worker")
+    worker_status = "not_started"
+    heartbeat_at = None
+    processed_events = 0
+    worker_has_error = False
+    if worker is not None:
+        heartbeat = worker.last_heartbeat
+        if heartbeat.tzinfo is None:
+            heartbeat = heartbeat.replace(tzinfo=timezone.utc)
+        heartbeat_at = heartbeat.isoformat()
+        age_seconds = (datetime.now(timezone.utc) - heartbeat).total_seconds()
+        worker_status = worker.status if age_seconds <= 30 else "stale"
+        processed_events = worker.processed_events
+        worker_has_error = bool(worker.last_error)
+
+    outbox_by_status = dict(
+        session.execute(select(OutboxEvent.status, func.count()).group_by(OutboxEvent.status)).all()
+    )
+    publish_errors = (
+        session.scalar(
+            select(func.count()).select_from(OutboxEvent).where(OutboxEvent.last_error.is_not(None))
+        )
+        or 0
+    )
+    artifact_dir = Path(__file__).resolve().parents[2] / "ml" / "artifacts" / "risk"
+    prediction_artifacts = {
+        stage: (artifact_dir / f"{stage}.joblib").is_file()
+        for stage in ("confirmation", "instructions", "pre_settlement")
+    }
+    return {
+        "database": database_status,
+        "worker": worker_status,
+        "worker_last_heartbeat": heartbeat_at,
+        "worker_processed_events": processed_events,
+        "worker_has_error": worker_has_error,
+        "kafka_configured": bool(settings.kafka_bootstrap_servers),
+        "outbox": {
+            "pending": outbox_by_status.get("pending", 0),
+            "published": outbox_by_status.get("published", 0),
+            "dead_letter": outbox_by_status.get("dead_letter", 0),
+            "publish_errors_recorded": publish_errors,
+        },
+        "prediction_artifacts": prediction_artifacts,
+        "simulation_only": True,
+    }
+
+
+@api.get("/counterparties")
+def list_counterparties(
+    session: Annotated[Session, Depends(get_session)],
+    limit: int = Query(default=100, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> list[dict]:
+    """List synthetic counterparties with aggregate settlement indicators."""
+    rows = session.execute(
+        select(
+            Counterparty.id,
+            Counterparty.name,
+            Counterparty.region,
+            func.count(Trade.id).label("trade_count"),
+            func.sum(case((Trade.status == "settled", 1), else_=0)).label("settled_count"),
+            func.sum(case((Trade.status == "failed", 1), else_=0)).label("failed_count"),
+        )
+        .outerjoin(Trade, Trade.counterparty_id == Counterparty.id)
+        .group_by(Counterparty.id, Counterparty.name, Counterparty.region)
+        .order_by(func.count(Trade.id).desc(), Counterparty.name)
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    open_exceptions = dict(
+        session.execute(
+            select(Trade.counterparty_id, func.count(ExceptionRecord.id))
+            .join(ExceptionRecord, ExceptionRecord.trade_id == Trade.id)
+            .where(ExceptionRecord.status == "open")
+            .group_by(Trade.counterparty_id)
+        ).all()
+    )
+    return [
+        {
+            "id": row.id,
+            "name": row.name,
+            "region": row.region,
+            "trade_count": row.trade_count,
+            "settled_count": row.settled_count or 0,
+            "failed_count": row.failed_count or 0,
+            "open_exceptions": open_exceptions.get(row.id, 0),
+            "settlement_rate": round((row.settled_count or 0) / row.trade_count, 4)
+            if row.trade_count
+            else None,
+            "simulation_only": True,
+        }
+        for row in rows
+    ]
 
 
 @api.post("/simulations", response_model=SimulationResponse, status_code=202)
@@ -254,6 +407,63 @@ def list_trades(
     return [TradeRead(**_trade_payload(trade)) for trade in trades]
 
 
+@api.get("/trades/page")
+def page_trades(
+    session: Annotated[Session, Depends(get_session)],
+    search: str | None = Query(default=None, max_length=120),
+    status: str | None = Query(default=None, max_length=32),
+    instrument: str | None = Query(default=None, max_length=40),
+    currency: str | None = Query(default=None, min_length=3, max_length=3),
+    side: str | None = Query(default=None, max_length=4),
+    sort: str = Query(
+        default="newest",
+        pattern="^(newest|oldest|value_high|value_low|settlement_soon|settlement_latest|counterparty)$",
+    ),
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict:
+    """Return a fully filtered, sorted database page plus its exact total count."""
+    statement = select(Trade).join(Counterparty).options(joinedload(Trade.counterparty))
+    count_statement = select(func.count()).select_from(Trade).join(Counterparty)
+    filters = []
+    if search:
+        needle = f"%{search}%"
+        filters.append(
+            (Trade.id.ilike(needle))
+            | (Trade.counterparty_id.ilike(needle))
+            | (Counterparty.name.ilike(needle))
+            | (Trade.instrument_type.ilike(needle))
+            | (Trade.currency.ilike(needle))
+        )
+    if status:
+        filters.append(Trade.status == status)
+    if instrument:
+        filters.append(Trade.instrument_type == instrument)
+    if currency:
+        filters.append(Trade.currency == currency.upper())
+    if side:
+        filters.append(Trade.side == side.upper())
+    if filters:
+        statement = statement.where(*filters)
+        count_statement = count_statement.where(*filters)
+    ordering = {
+        "newest": (Trade.executed_at.desc(), Trade.id),
+        "oldest": (Trade.executed_at, Trade.id),
+        "value_high": (Trade.trade_value.desc(), Trade.id),
+        "value_low": (Trade.trade_value, Trade.id),
+        "settlement_soon": (Trade.expected_settlement_date, Trade.id),
+        "settlement_latest": (Trade.expected_settlement_date.desc(), Trade.id),
+        "counterparty": (Counterparty.name, Trade.id),
+    }[sort]
+    rows = session.scalars(statement.order_by(*ordering).offset(offset).limit(limit)).all()
+    return {
+        "items": [TradeRead(**_trade_payload(trade)).model_dump(mode="json") for trade in rows],
+        "total": session.scalar(count_statement) or 0,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
 def _trade_payload(trade: Trade) -> dict:
     return {
         "id": trade.id,
@@ -372,6 +582,80 @@ def read_counterparty(
         "name": counterparty.name,
         "region": counterparty.region,
         "trade_count": trade_count,
+        "simulation_only": True,
+    }
+
+
+@api.get("/counterparties/{counterparty_id}/trades", response_model=list[TradeRead])
+def list_counterparty_trades(
+    counterparty_id: str,
+    session: Annotated[Session, Depends(get_session)],
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+) -> list[TradeRead]:
+    """List recent synthetic trades associated with one counterparty."""
+    if session.get(Counterparty, counterparty_id) is None:
+        raise HTTPException(status_code=404, detail="Counterparty not found")
+    rows = session.scalars(
+        select(Trade)
+        .options(joinedload(Trade.counterparty))
+        .where(Trade.counterparty_id == counterparty_id)
+        .order_by(Trade.executed_at.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    return [TradeRead(**_trade_payload(trade)) for trade in rows]
+
+
+@api.get("/counterparties/{counterparty_id}/relationships")
+def counterparty_relationships(
+    counterparty_id: str, session: Annotated[Session, Depends(get_session)]
+) -> dict:
+    """Show counterparties connected through shared synthetic instrument/currency activity."""
+    counterparty = session.get(Counterparty, counterparty_id)
+    if counterparty is None:
+        raise HTTPException(status_code=404, detail="Counterparty not found")
+    rows = session.execute(
+        select(
+            Trade.counterparty_id,
+            Counterparty.name,
+            Counterparty.region,
+            Trade.instrument_type,
+            Trade.currency,
+        ).join(Counterparty, Counterparty.id == Trade.counterparty_id)
+    ).all()
+    activity: dict[str, dict] = {}
+    for row in rows:
+        item = activity.setdefault(
+            row.counterparty_id,
+            {"name": row.name, "region": row.region, "instruments": set(), "currencies": set()},
+        )
+        item["instruments"].add(row.instrument_type)
+        item["currencies"].add(row.currency)
+    selected = activity.get(counterparty_id, {"instruments": set(), "currencies": set()})
+    related = []
+    for related_id, item in activity.items():
+        if related_id == counterparty_id:
+            continue
+        shared_instruments = sorted(selected["instruments"] & item["instruments"])
+        shared_currencies = sorted(selected["currencies"] & item["currencies"])
+        if shared_instruments or shared_currencies:
+            related.append(
+                {
+                    "id": related_id,
+                    "name": item["name"],
+                    "region": item["region"],
+                    "shared_instruments": shared_instruments,
+                    "shared_currencies": shared_currencies,
+                }
+            )
+    related.sort(key=lambda item: (item["name"], item["id"]))
+    return {
+        "counterparty_id": counterparty_id,
+        "relationships": related,
+        "relationship_basis": (
+            "Shared synthetic instruments or currencies only; not a real exposure network."
+        ),
         "simulation_only": True,
     }
 

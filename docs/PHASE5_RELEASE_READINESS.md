@@ -1,6 +1,6 @@
 # Phase 5: Release Readiness
 
-**Checked:** December 11, 2026  
+**Checked:** December 12, 2026
 **Project scope:** synthetic portfolio demonstration; not a production financial service.
 
 **Release route selected:** GitHub only; no hosting or cloud deployment.
@@ -9,14 +9,15 @@
 
 - Ruff lint: passed.
 - Ruff format check: passed (40 files already formatted).
-- Frontend production build: passed. Vite generated a 256.56 kB JavaScript entry chunk (79.12 kB gzip) and a 463.07 kB charts chunk (133.04 kB gzip).
+- Frontend production build: passed after the final UI changes. Vite generated a 276.93 kB JavaScript entry chunk (84.08 kB gzip) and a 463.07 kB charts chunk (133.04 kB gzip).
+- Ruff lint and formatting checks: passed after the final backend changes (46 Python files checked).
 - Synthetic generation benchmark: 1,000 trades and 4,290 events in 0.113 seconds (about 8,812 trades/second) on the current Windows host. This measures in-memory generation only; it does not measure database writes, Kafka throughput, or hosted latency.
 - Secret hygiene: the local `.env` exists and is ignored by Git; a scan of project source files found no common cloud/API private-key patterns.
 - Prior user-run integration verification: Docker PostgreSQL and Redpanda reported healthy; one 25-trade run persisted all 110 expected events and completed.
 
 ## Test-run limitation
 
-The user's prior local run reported 23 passing tests. The current checkout collects 24 tests, but this execution environment cannot complete the `TestClient`-based API tests: Starlette blocks while creating an asyncio socket pair on Windows, before the affected test starts. Ruff and the frontend build both complete here. Re-run `python -m pytest` in the project's activated `.venv` on the user's normal Windows terminal before publishing.
+The user's prior local run reported 23 passing tests. This checkout adds tests for release summary and full-dataset trade paging endpoints. This execution environment previously could not complete the `TestClient`-based API tests: Starlette blocked while creating an asyncio socket pair on Windows, before the affected test started. Re-run `python -m pytest` in the project's activated `.venv` on the user's normal Windows terminal before publishing.
 
 ## Hosting choices and indicative costs
 
@@ -40,9 +41,9 @@ References: [Render pricing](https://render.com/pricing), [Render free service l
 - The existing Compose file is local development infrastructure: it uses the placeholder PostgreSQL password `change-me`, exposes local ports, and runs a single-node Redpanda dev container.
 - Kafka producer, admin client, and consumer currently use unauthenticated PLAINTEXT connections. Managed Redpanda requires configuring secure broker authentication before connecting the hosted services.
 - Hosted setup needs a strong `APP_ACCESS_TOKEN`, the deployed frontend origin in `FRONTEND_ORIGIN`, and the managed PostgreSQL and Kafka connection settings in each backend service's secret environment.
-- Git currently has no commits and no remote. `.env` is ignored, but GitHub publication has not been prepared as a repository push.
+- The initial repository commit (`b75e01a`) is pushed to `origin/main`. `.env` is ignored by Git; the local secret scan found no common cloud/API private-key patterns in source files.
 
-The user selected GitHub-only release. The publishing instructions are in `docs/GITHUB_PUBLISHING.md`. The session cannot write Git's `.git` metadata, so the initial commit and push must be done in the user's terminal after choosing repository visibility.
+The user selected GitHub-only release. The project remains local-only as a running application; pushing source to GitHub does not host the frontend or backend.
 
 ## Recommended route for a portfolio demo
 
