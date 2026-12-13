@@ -190,6 +190,42 @@ def evaluate(
     }
 
 
+def rules_baseline_scores(rows: pd.DataFrame) -> np.ndarray:
+    """Return a deterministic, stage-aware flag for observable shortfalls/mismatches."""
+    cash_short = rows["cash_coverage_ratio"].to_numpy() < 1.0
+    securities_short = rows["securities_coverage_ratio"].to_numpy() < 1.0
+    instruction_known = rows["instructions_known"].to_numpy().astype(bool)
+    instruction_mismatch = instruction_known & (rows["instructions_matched"].to_numpy() == 0)
+    return (cash_short | securities_short | instruction_mismatch).astype(float)
+
+
+SUMMARY_METRICS = (
+    "precision",
+    "recall",
+    "f1",
+    "pr_auc",
+    "roc_auc",
+    "brier_score",
+    "expected_calibration_error",
+    "false_positive_rate",
+    "positive_rate",
+)
+
+
+def summarize_seed_metrics(results: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    """Summarize seed-level test metrics with mean, sample SD, and observed range."""
+    summary = {}
+    for metric in SUMMARY_METRICS:
+        values = np.asarray([result[metric] for result in results], dtype=float)
+        summary[metric] = {
+            "mean": float(values.mean()),
+            "sample_std": float(values.std(ddof=1)) if len(values) > 1 else 0.0,
+            "min": float(values.min()),
+            "max": float(values.max()),
+        }
+    return summary
+
+
 def explain_features(
     pipeline: Pipeline,
     rows: pd.DataFrame,
@@ -241,18 +277,25 @@ def run_experiment(
     *,
     trade_count: int = 15_600,
     seed: int = 42,
-    artifact_dir: Path = DEFAULT_ARTIFACT_DIR,
+    artifact_dir: Path | None = DEFAULT_ARTIFACT_DIR,
+    graph_allowed_by_stage: dict[str, bool] | None = None,
+    include_shap: bool = True,
 ) -> dict[str, Any]:
-    """Train core and graph models per stage, select on validation, report held-out test."""
+    """Compare one seed's rules/core/graph candidates using temporal validation and test sets."""
     frame = build_feature_frame(trade_count=trade_count, seed=seed)
     validate_feature_frame(frame)
-    artifact_dir.mkdir(parents=True, exist_ok=True)
+    if artifact_dir is not None:
+        artifact_dir.mkdir(parents=True, exist_ok=True)
     report: dict[str, Any] = {
         "synthetic_only": True,
         "label_definition": "1 when final synthetic outcome is failed or delayed; otherwise 0",
         "seed": seed,
         "trades": trade_count,
         "prediction_rows": int(len(frame)),
+        "rules_baseline_definition": (
+            "Flag if a known cash/securities coverage ratio is below 1, or known instructions "
+            "are unmatched. This binary flag is a heuristic, not a calibrated probability."
+        ),
         "stages": {},
     }
 
@@ -266,11 +309,16 @@ def run_experiment(
                 for name, part in (("train", train), ("validation", validation), ("test", test))
             },
             "validation_candidates": {},
+            "test_candidates": {},
             "test_results": {},
+            "rules_baseline": {},
         }
-        fitted: dict[tuple[str, bool], tuple[Pipeline, float, float]] = {}
+        fitted: dict[tuple[str, bool], dict[str, Any]] = {}
 
         for include_graph in (False, True):
+            if include_graph and graph_allowed_by_stage is not None:
+                if not graph_allowed_by_stage.get(stage, False):
+                    continue
             columns = feature_columns(include_graph=include_graph)
             for model_name, model in candidate_models(train["target"], seed).items():
                 pipeline = make_pipeline(model, columns)
@@ -283,71 +331,206 @@ def run_experiment(
                     validation["target"].to_numpy(), validation_probabilities, threshold
                 )
                 key = (model_name, include_graph)
-                fitted[key] = (pipeline, threshold, validation_metrics["pr_auc"])
+                test_probabilities = pipeline.predict_proba(test[columns])[:, 1]
+                test_metrics = evaluate(test["target"].to_numpy(), test_probabilities, threshold)
+                fitted[key] = {
+                    "pipeline": pipeline,
+                    "threshold": threshold,
+                    "validation_pr_auc": validation_metrics["pr_auc"],
+                    "validation_metrics": validation_metrics,
+                    "test_probabilities": test_probabilities,
+                    "test_metrics": test_metrics,
+                    "columns": columns,
+                }
                 candidate_name = f"{model_name}_{'graph' if include_graph else 'core'}"
                 stage_result["validation_candidates"][candidate_name] = validation_metrics
+                stage_result["test_candidates"][candidate_name] = test_metrics
 
-        winner = max(fitted, key=lambda key: fitted[key][2])
+        winner = max(fitted, key=lambda key: fitted[key]["validation_pr_auc"])
         selected_model, include_graph = winner
-        pipeline, threshold, _ = fitted[winner]
-        columns = feature_columns(include_graph=include_graph)
-        test_probabilities = pipeline.predict_proba(test[columns])[:, 1]
+        selected = fitted[winner]
+        pipeline = selected["pipeline"]
+        threshold = selected["threshold"]
+        columns = selected["columns"]
         stage_result["selected"] = {
             "model": selected_model,
             "graph_features": include_graph,
             "threshold_from_validation": threshold,
         }
-        stage_result["test_results"] = evaluate(
-            test["target"].to_numpy(), test_probabilities, threshold
-        )
-        stage_result["test_results"]["shap_top_features"] = explain_features(
-            pipeline, test, columns, background_rows=train
-        )
+        stage_result["test_results"] = dict(selected["test_metrics"])
+        if include_shap:
+            stage_result["test_results"]["shap_top_features"] = explain_features(
+                pipeline, test, columns, background_rows=train
+            )
         stage_result["graph_gain_validation_pr_auc"] = {
-            model_name: fitted[(model_name, True)][2] - fitted[(model_name, False)][2]
+            model_name: fitted[(model_name, True)]["validation_pr_auc"]
+            - fitted[(model_name, False)]["validation_pr_auc"]
             for model_name in ("logistic_regression", "random_forest", "xgboost")
+            if (model_name, True) in fitted and (model_name, False) in fitted
         }
-        joblib.dump(
-            {
-                "pipeline": pipeline,
-                "stage": stage,
-                "feature_columns": columns,
-                "explanation_background": train[columns].sample(
-                    min(32, len(train)), random_state=seed
-                ),
-                "threshold": threshold,
-                "model_name": selected_model,
-                "graph_features": include_graph,
-                "synthetic_only": True,
-            },
-            artifact_dir / f"{stage}.joblib",
+        best_core = max(
+            fitted[(model_name, False)]["validation_pr_auc"]
+            for model_name in ("logistic_regression", "random_forest", "xgboost")
         )
+        best_graph = max(
+            (
+                fitted[(model_name, True)]["validation_pr_auc"]
+                for model_name in ("logistic_regression", "random_forest", "xgboost")
+                if (model_name, True) in fitted
+            ),
+            default=float("nan"),
+        )
+        stage_result["best_graph_vs_core_validation_pr_auc_delta"] = (
+            float(best_graph - best_core) if np.isfinite(best_graph) else None
+        )
+        baseline = rules_baseline_scores(test)
+        stage_result["rules_baseline"] = evaluate(
+            test["target"].to_numpy(), baseline, threshold=0.5
+        )
+        stage_result["rules_baseline"]["score_type"] = "binary_rule_flag_not_probability"
+
+        if artifact_dir is not None:
+            joblib.dump(
+                {
+                    "pipeline": pipeline,
+                    "stage": stage,
+                    "feature_columns": columns,
+                    "explanation_background": train[columns].sample(
+                        min(32, len(train)), random_state=seed
+                    ),
+                    "threshold": threshold,
+                    "model_name": selected_model,
+                    "graph_features": include_graph,
+                    "synthetic_only": True,
+                },
+                artifact_dir / f"{stage}.joblib",
+            )
         report["stages"][stage] = stage_result
 
-    report_path = artifact_dir / "evaluation.json"
-    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if artifact_dir is not None:
+        report_path = artifact_dir / "evaluation.json"
+        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
+
+
+def run_multi_seed_experiment(
+    *,
+    trade_count: int = 15_600,
+    seeds: list[int] | tuple[int, ...] = (42, 43, 44, 45, 46),
+    artifact_seed: int = 42,
+    artifact_dir: Path = DEFAULT_ARTIFACT_DIR,
+) -> dict[str, Any]:
+    """Evaluate five or more data seeds and retain graph inputs on repeatable validation gain."""
+    seeds = list(dict.fromkeys(seeds))
+    if len(seeds) < 5:
+        raise ValueError("At least five distinct seeds are required")
+    if artifact_seed not in seeds:
+        raise ValueError("artifact_seed must be included in the evaluated seeds")
+
+    reports = [
+        run_experiment(
+            trade_count=trade_count,
+            seed=seed,
+            artifact_dir=None,
+            include_shap=False,
+        )
+        for seed in seeds
+    ]
+    stage_summaries: dict[str, Any] = {}
+    graph_allowed: dict[str, bool] = {}
+    for stage in STAGES:
+        deltas = [
+            report["stages"][stage]["best_graph_vs_core_validation_pr_auc_delta"]
+            for report in reports
+        ]
+        positive_count = sum(delta is not None and delta > 0 for delta in deltas)
+        mean_delta = float(np.mean([delta for delta in deltas if delta is not None]))
+        graph_allowed[stage] = positive_count >= int(np.ceil(0.8 * len(seeds))) and mean_delta > 0
+
+        candidate_names = sorted(reports[0]["stages"][stage]["test_candidates"])
+        model_summaries = {
+            name: summarize_seed_metrics(
+                [report["stages"][stage]["test_candidates"][name] for report in reports]
+            )
+            for name in candidate_names
+        }
+        selected_metrics = [report["stages"][stage]["test_results"] for report in reports]
+        rules_metrics = [report["stages"][stage]["rules_baseline"] for report in reports]
+        stage_summaries[stage] = {
+            "rules_baseline": summarize_seed_metrics(rules_metrics),
+            "models": model_summaries,
+            "validation_graph_gain": {
+                "best_graph_vs_best_core_delta_by_seed": deltas,
+                "positive_seeds": positive_count,
+                "total_seeds": len(seeds),
+                "mean_delta": mean_delta,
+                "retain_graph_features": graph_allowed[stage],
+                "rule": (
+                    "Keep graph features only with positive validation gain on at least 80% "
+                    "of seeds and positive mean gain."
+                ),
+            },
+            "validation_selected_model_test_summary": summarize_seed_metrics(selected_metrics),
+            "selected_model_by_seed": [report["stages"][stage]["selected"] for report in reports],
+        }
+
+    # Refit only the canonical artifact seed after the cross-seed graph decision.
+    artifact_report = run_experiment(
+        trade_count=trade_count,
+        seed=artifact_seed,
+        artifact_dir=artifact_dir,
+        graph_allowed_by_stage=graph_allowed,
+        include_shap=False,
+    )
+    aggregate = {
+        "synthetic_only": True,
+        "trade_count_per_seed": trade_count,
+        "seeds": seeds,
+        "artifact_seed": artifact_seed,
+        "graph_retention_rule": (
+            "Validation gain positive on at least 80% of seeds and positive mean gain."
+        ),
+        "stages": stage_summaries,
+        "per_seed_runs": reports,
+        "serving_artifacts": {
+            stage: artifact_report["stages"][stage]["selected"] for stage in STAGES
+        },
+    }
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "evaluation.json").write_text(json.dumps(aggregate, indent=2), encoding="utf-8")
+    return aggregate
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trades", type=int, default=15_600)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44, 45, 46])
+    parser.add_argument("--artifact-seed", type=int, default=42)
     parser.add_argument("--artifact-dir", type=Path, default=DEFAULT_ARTIFACT_DIR)
     args = parser.parse_args()
-    report = run_experiment(
+    report = run_multi_seed_experiment(
         trade_count=args.trades,
-        seed=args.seed,
+        seeds=args.seeds,
+        artifact_seed=args.artifact_seed,
         artifact_dir=args.artifact_dir,
     )
+    print(f"Synthetic multi-seed evaluation: {report['seeds']}")
     for stage, result in report["stages"].items():
-        metrics = result["test_results"]
+        baseline = result["rules_baseline"]
         print(
-            f"{stage}: selected={result['selected']['model']} "
-            f"graph={result['selected']['graph_features']} "
-            f"PR-AUC={metrics['pr_auc']:.3f} recall={metrics['recall']:.3f} "
-            f"precision={metrics['precision']:.3f} F1={metrics['f1']:.3f} "
-            f"FPR={metrics['false_positive_rate']:.3f} Brier={metrics['brier_score']:.3f}"
+            f"{stage}: rules PR-AUC={baseline['pr_auc']['mean']:.3f} "
+            f"(+/- {baseline['pr_auc']['sample_std']:.3f})"
+        )
+        for candidate, metrics in result["models"].items():
+            print(
+                f"  {candidate}: PR-AUC={metrics['pr_auc']['mean']:.3f} "
+                f"(+/- {metrics['pr_auc']['sample_std']:.3f}), "
+                f"F1={metrics['f1']['mean']:.3f} (+/- {metrics['f1']['sample_std']:.3f}), "
+                f"Brier={metrics['brier_score']['mean']:.3f} "
+                f"(+/- {metrics['brier_score']['sample_std']:.3f})"
+            )
+        print(
+            f"  graph features retained: {result['validation_graph_gain']['retain_graph_features']}"
         )
     print(f"Detailed report: {args.artifact_dir / 'evaluation.json'}")
 

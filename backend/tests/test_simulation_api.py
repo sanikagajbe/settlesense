@@ -32,10 +32,21 @@ def test_simulation_is_reproducible_for_same_seed_and_as_of_date() -> None:
     second = generate_simulation(count=8, seed=123, as_of_date=date(2026, 12, 1))
 
     first_summary = [
-        (row["trade"]["id"], row["trade"]["scenario"], row["trade"]["trade_value"]) for row in first
+        (
+            row["trade"]["id"],
+            row["trade"]["scenario"],
+            row["trade"]["trade_value"],
+            row["outcome"],
+        )
+        for row in first
     ]
     second_summary = [
-        (row["trade"]["id"], row["trade"]["scenario"], row["trade"]["trade_value"])
+        (
+            row["trade"]["id"],
+            row["trade"]["scenario"],
+            row["trade"]["trade_value"],
+            row["outcome"],
+        )
         for row in second
     ]
     assert first_summary == second_summary
@@ -78,12 +89,21 @@ def test_out_of_order_events_do_not_replace_newer_trade_status(client) -> None:
 
     _process_queued_events(test_session, created["simulation_id"])
     trade = api_client.get("/api/v1/trades").json()[0]
-    assert trade["status"] == "settled"
-    assert api_client.get(f"/api/v1/simulations/{created['simulation_id']}").json()["status"] == (
-        "completed"
+    expected = generate_simulation(
+        count=1,
+        seed=8,
+        selected_scenarios=["out_of_order"],
+        as_of_date=date(2026, 12, 1),
+    )[0]["outcome"]
+    assert trade["status"] == expected
+    assert api_client.get(f"/api/v1/simulations/{created['simulation_id']}").json()["status"] in (
+        "completed",
+        "attention",
     )
     events = api_client.get(f"/api/v1/trades/{trade['id']}/events").json()
-    assert [event["sequence_number"] for event in events] == [1, 2, 3, 4]
+    sequences = [event["sequence_number"] for event in events]
+    assert sequences == sorted(sequences)
+    assert max(sequences) == len(events)
 
 
 def test_duplicate_events_are_idempotent_and_exceptions_are_investigable(client) -> None:
@@ -100,7 +120,13 @@ def test_duplicate_events_are_idempotent_and_exceptions_are_investigable(client)
     _process_queued_events(test_session, created["simulation_id"])
 
     trade = api_client.get("/api/v1/trades").json()[0]
-    assert trade["status"] == "failed"
+    expected = generate_simulation(
+        count=1,
+        seed=9,
+        selected_scenarios=["insufficient_cash"],
+        as_of_date=date(2026, 12, 1),
+    )[0]["outcome"]
+    assert trade["status"] == expected
     events = api_client.get(f"/api/v1/trades/{trade['id']}/events").json()
     assert len(events) == len({event["event_id"] for event in events})
 
@@ -131,7 +157,13 @@ def test_duplicate_events_are_idempotent(client) -> None:
 
     trade = api_client.get("/api/v1/trades").json()[0]
     events = api_client.get(f"/api/v1/trades/{trade['id']}/events").json()
-    assert trade["status"] == "settled"
+    expected = generate_simulation(
+        count=1,
+        seed=11,
+        selected_scenarios=["duplicate_event"],
+        as_of_date=date(2026, 12, 1),
+    )[0]["outcome"]
+    assert trade["status"] == expected
     assert len(events) == len({event["event_id"] for event in events})
 
 
@@ -149,7 +181,13 @@ def test_corrected_instruction_scenario_records_both_versions(client) -> None:
     _process_queued_events(test_session, created["simulation_id"])
 
     trade = api_client.get("/api/v1/trades").json()[0]
-    assert trade["status"] == "settled"
+    generated = generate_simulation(
+        count=1,
+        seed=13,
+        selected_scenarios=["corrected_instruction"],
+        as_of_date=date(2026, 12, 1),
+    )[0]
+    assert trade["status"] == generated["outcome"]
     with test_session() as session:
         versions = session.scalars(
             select(OutboxEvent.message["payload"]["version"].as_integer())
@@ -157,7 +195,7 @@ def test_corrected_instruction_scenario_records_both_versions(client) -> None:
             .order_by(OutboxEvent.id)
         ).all()
     assert 1 in versions
-    assert 2 in versions
+    assert (2 in versions) == (generated["outcome"] == "settled")
 
 
 def test_replay_records_audit_event_without_repeating_business_side_effects(client) -> None:

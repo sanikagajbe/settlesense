@@ -164,6 +164,7 @@ def build_feature_frame(
         records = generate_simulation(
             count=batch_count,
             seed=seed + batch_index,
+            reliability_seed=seed,
             as_of_date=cohort_date,
             simulation_id=f"ml-cohort-{seed}-{batch_index}",
         )
