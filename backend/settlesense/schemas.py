@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class SimulationRequest(BaseModel):
@@ -41,6 +41,15 @@ class EventEnvelope(BaseModel):
     correlation_id: UUID
     payload: dict[str, Any] = Field(default_factory=dict)
     replay_of: UUID | None = None
+
+    @model_validator(mode="after")
+    def validate_instruction_version(self) -> "EventEnvelope":
+        """Reject malformed instruction versions before the worker touches the database."""
+        if self.event_type == "settlement.instructions":
+            version = self.payload.get("version", 1)
+            if type(version) is not int or version < 1:
+                raise ValueError("instruction payload version must be a positive integer")
+        return self
 
 
 class TradeRead(BaseModel):

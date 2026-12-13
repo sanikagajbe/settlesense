@@ -21,11 +21,17 @@ def create_producer() -> KafkaProducer:
     )
 
 
-def send_dead_letter(producer: KafkaProducer, payload: dict[str, Any], reason: str) -> None:
+def send_dead_letter(
+    producer: KafkaProducer,
+    payload: Any,
+    reason: str,
+    *,
+    source: dict[str, Any] | None = None,
+) -> None:
     producer.send(
         DEAD_LETTER_TOPIC,
-        key=str(payload.get("trade_id", "unknown")),
-        value={"original": payload, "reason": reason},
+        key=str(payload.get("trade_id", "unknown") if isinstance(payload, dict) else "unknown"),
+        value={"original": payload, "reason": reason, "source": source or {}},
     ).get(timeout=10)
 
 

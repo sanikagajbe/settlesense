@@ -7,9 +7,15 @@ from datetime import datetime, timedelta, timezone
 
 from kafka import KafkaConsumer
 from kafka.admin import KafkaAdminClient, NewTopic
+from kafka.errors import KafkaError
 from kafka.structs import OffsetAndMetadata, TopicPartition
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import (
+    DisconnectionError,
+    OperationalError,
+)
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from settlesense.config import settings
 from settlesense.database import SessionLocal
@@ -22,6 +28,7 @@ from settlesense.topics import ALL_TOPICS, CONSUMER_TOPICS
 
 logger = logging.getLogger("settlesense.worker")
 WORKER_NAME = "settlesense-worker"
+MAX_RETRY_BACKOFF_SECONDS = 30
 
 
 def update_heartbeat(
@@ -109,7 +116,12 @@ def publish_outbox_batch(producer, batch_size: int = 50) -> int:
                 row.last_error = str(exc)[:2000]
                 if row.attempts >= settings.kafka_max_retries:
                     try:
-                        send_dead_letter(producer, row.message, row.last_error)
+                        send_dead_letter(
+                            producer,
+                            row.message,
+                            row.last_error,
+                            source={"kind": "outbox", "topic": row.topic, "event_id": row.event_id},
+                        )
                         row.status = "dead_letter"
                     except Exception as dlq_error:  # noqa: BLE001
                         row.next_attempt_at = now + timedelta(seconds=30)
@@ -122,6 +134,138 @@ def publish_outbox_batch(producer, batch_size: int = 50) -> int:
                 )
         session.commit()
     return published
+
+
+def _retry_delay(attempt: int) -> float:
+    """Return exponential retry delay capped so a partition eventually gets retried."""
+    return float(min(2 ** min(max(attempt - 1, 0), 6), MAX_RETRY_BACKOFF_SECONDS))
+
+
+def _defer_record(
+    consumer: KafkaConsumer,
+    record,
+    retry_counts: dict[tuple[str, int, int], int],
+    paused_until: dict[TopicPartition, float],
+    reason: str,
+) -> None:
+    """Seek to an uncommitted offset and pause only its partition until backoff expires."""
+    key = (record.topic, record.partition, record.offset)
+    attempt = retry_counts.get(key, 0) + 1
+    retry_counts[key] = attempt
+    partition = TopicPartition(record.topic, record.partition)
+    delay = _retry_delay(attempt)
+    consumer.seek(partition, record.offset)
+    consumer.pause(partition)
+    paused_until[partition] = time.monotonic() + delay
+    logger.warning(
+        "event_retry_scheduled",
+        extra={
+            "event_id": key,
+            "attempt": attempt,
+            "retry_after_seconds": delay,
+            "reason": reason[:500],
+        },
+    )
+
+
+def _commit_or_defer(
+    consumer: KafkaConsumer,
+    record,
+    retry_counts: dict[tuple[str, int, int], int],
+    paused_until: dict[TopicPartition, float],
+) -> bool:
+    try:
+        commit_record(consumer, record)
+    except KafkaError as exc:
+        _defer_record(consumer, record, retry_counts, paused_until, f"offset commit failed: {exc}")
+        return False
+    retry_counts.pop((record.topic, record.partition, record.offset), None)
+    return True
+
+
+def handle_consumer_record(
+    record,
+    consumer: KafkaConsumer,
+    producer,
+    retry_counts: dict[tuple[str, int, int], int],
+    paused_until: dict[TopicPartition, float],
+) -> bool:
+    """Process one record; return False when only its partition must be retried later."""
+    source = {
+        "kind": "consumer",
+        "topic": record.topic,
+        "partition": record.partition,
+        "offset": record.offset,
+    }
+    try:
+        if not isinstance(record.value, bytes):
+            raise TypeError("Kafka record value must be bytes")
+        message = json.loads(record.value.decode("utf-8"))
+    except (AttributeError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        malformed = {
+            "raw": (
+                record.value.decode("utf-8", errors="replace")
+                if isinstance(record.value, bytes)
+                else repr(record.value)
+            ),
+            "topic": record.topic,
+            "partition": record.partition,
+            "offset": record.offset,
+        }
+        try:
+            send_dead_letter(producer, malformed, str(exc), source=source)
+        except Exception as dlq_error:  # noqa: BLE001 - do not commit before DLQ confirms
+            _defer_record(consumer, record, retry_counts, paused_until, str(dlq_error))
+            return False
+        return _commit_or_defer(consumer, record, retry_counts, paused_until)
+
+    try:
+        envelope = EventEnvelope.model_validate(message)
+    except ValidationError as exc:
+        try:
+            send_dead_letter(producer, message, str(exc), source=source)
+        except Exception as dlq_error:  # noqa: BLE001 - do not commit before DLQ confirms
+            _defer_record(consumer, record, retry_counts, paused_until, str(dlq_error))
+            return False
+        return _commit_or_defer(consumer, record, retry_counts, paused_until)
+
+    try:
+        with SessionLocal.begin() as session:
+            inserted = process_event(session, envelope)
+        if inserted:
+            update_heartbeat("healthy", processed_increment=1)
+            logger.info(
+                "event_processed",
+                extra={"event_id": envelope.event_id, "trade_id": envelope.trade_id},
+            )
+        else:
+            logger.info("duplicate_event_ignored", extra={"event_id": envelope.event_id})
+    except (OperationalError, DisconnectionError, SQLAlchemyTimeoutError) as exc:
+        # A temporary database outage must never turn a valid event into a dead letter.
+        _defer_record(consumer, record, retry_counts, paused_until, str(exc))
+        return False
+    except Exception as exc:  # noqa: BLE001 - bounded retries protect the partition from poison events
+        key = (record.topic, record.partition, record.offset)
+        attempt = retry_counts.get(key, 0) + 1
+        if attempt < max(1, settings.kafka_max_retries):
+            logger.exception(
+                "event_processing_failed",
+                extra={"event_id": envelope.event_id, "attempt": attempt},
+            )
+            _defer_record(consumer, record, retry_counts, paused_until, str(exc))
+            return False
+        try:
+            send_dead_letter(producer, message, str(exc), source=source)
+        except Exception as dlq_error:  # noqa: BLE001 - retain the original offset until DLQ confirms
+            _defer_record(consumer, record, retry_counts, paused_until, str(dlq_error))
+            return False
+        logger.error(
+            "event_dead_lettered_after_retries",
+            extra={"event_id": envelope.event_id, "attempt": attempt},
+        )
+        return _commit_or_defer(consumer, record, retry_counts, paused_until)
+
+    return _commit_or_defer(consumer, record, retry_counts, paused_until)
 
 
 def run_worker() -> None:
@@ -140,65 +284,32 @@ def run_worker() -> None:
     )
     logger.info("worker_started", extra={"topics": CONSUMER_TOPICS})
     last_heartbeat = 0.0
+    retry_counts: dict[tuple[str, int, int], int] = {}
+    paused_until: dict[TopicPartition, float] = {}
     try:
         while True:
+            now = time.monotonic()
+            for partition, retry_at in list(paused_until.items()):
+                if now >= retry_at:
+                    consumer.resume(partition)
+                    paused_until.pop(partition, None)
             if time.monotonic() - last_heartbeat >= 10:
-                update_heartbeat("healthy")
+                try:
+                    update_heartbeat("healthy")
+                except (OperationalError, DisconnectionError, SQLAlchemyTimeoutError):
+                    logger.exception("worker_heartbeat_database_unavailable")
                 last_heartbeat = time.monotonic()
-            publish_outbox_batch(producer)
+            try:
+                publish_outbox_batch(producer)
+            except (OperationalError, DisconnectionError, SQLAlchemyTimeoutError):
+                logger.exception("outbox_database_unavailable")
             polled = consumer.poll(timeout_ms=1000, max_records=50)
-            transient_failure = False
-            for topic_partition, records in polled.items():
+            for _topic_partition, records in polled.items():
                 for record in records:
-                    try:
-                        message = json.loads(record.value.decode("utf-8"))
-                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                        malformed = {
-                            "raw": record.value.decode("utf-8", errors="replace"),
-                            "topic": record.topic,
-                            "partition": record.partition,
-                            "offset": record.offset,
-                        }
-                        send_dead_letter(producer, malformed, str(exc))
-                        commit_record(consumer, record)
-                        continue
-                    try:
-                        envelope = EventEnvelope.model_validate(message)
-                    except ValidationError as exc:
-                        send_dead_letter(producer, message, str(exc))
-                        commit_record(consumer, record)
-                        continue
-
-                    try:
-                        with SessionLocal.begin() as session:
-                            inserted = process_event(session, envelope)
-                        if inserted:
-                            update_heartbeat("healthy", processed_increment=1)
-                            logger.info(
-                                "event_processed",
-                                extra={
-                                    "event_id": envelope.event_id,
-                                    "trade_id": envelope.trade_id,
-                                },
-                            )
-                        else:
-                            logger.info(
-                                "duplicate_event_ignored", extra={"event_id": envelope.event_id}
-                            )
-                        commit_record(consumer, record)
-                    except ValueError as exc:
-                        send_dead_letter(producer, message, str(exc))
-                        commit_record(consumer, record)
-                    except Exception:
-                        logger.exception(
-                            "event_processing_failed", extra={"event_id": envelope.event_id}
-                        )
-                        consumer.seek(topic_partition, record.offset)
-                        time.sleep(1)
-                        transient_failure = True
+                    if not handle_consumer_record(
+                        record, consumer, producer, retry_counts, paused_until
+                    ):
                         break
-                if transient_failure:
-                    break
     except KeyboardInterrupt:
         logger.info("worker_stopping")
     finally:

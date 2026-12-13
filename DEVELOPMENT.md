@@ -230,3 +230,16 @@ Build the production assets and run the TypeScript check with:
 ```powershell
 npm run build
 ```
+
+## Inspect or replay dead-letter events
+
+Run these commands from the repository root with the project virtual environment active, `.env` configured, and Redpanda available. The API and worker do not need to be running. Inspection is read-only and starts from the beginning of the dead-letter topic. Replay targets one exact dead-letter partition and offset, validates the original envelope and event-type topic, then republishes the original JSON unchanged. It preserves the event ID, so repeating the same replay is idempotent. An event that still has an invalid payload must be repaired before replay; the tool will refuse it.
+
+Unexpected processing errors are attempted up to `KAFKA_MAX_RETRIES` times (default `5`) with exponential backoff capped at 30 seconds. The affected Kafka partition is paused during backoff while other partitions remain eligible for processing. Database operational, disconnection, and pool-timeout errors keep retrying with the same capped backoff and are never dead-lettered by that retry limit. Invalid JSON and schema-invalid messages are sent to the DLQ before their offsets are committed; if the broker cannot confirm the DLQ write, the source offset remains uncommitted.
+
+```powershell
+python -m settlesense.dead_letters inspect --limit 20
+python -m settlesense.dead_letters replay --partition 0 --offset 12
+```
+
+Use the `partition` and `offset` shown by the inspection output in the replay command. The dead-letter record remains available for investigation.

@@ -1,5 +1,9 @@
+import json
+from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from uuid import uuid4
 
 from kafka.structs import OffsetAndMetadata, TopicPartition
 
@@ -54,7 +58,7 @@ def test_outbox_moves_to_dead_letter_after_retry_limit(client, monkeypatch) -> N
     monkeypatch.setattr(
         worker,
         "send_dead_letter",
-        lambda producer, message, reason: dead_letters.append((message, reason)),
+        lambda producer, message, reason, **kwargs: dead_letters.append((message, reason)),
     )
     worker.publish_outbox_batch(producer=object())
 
@@ -105,3 +109,131 @@ def test_worker_bootstrap_creates_all_event_and_dead_letter_topics(monkeypatch) 
     worker.ensure_topics(enabled=True)
 
     assert set(created) == set(worker.ALL_TOPICS)
+
+
+def _record(event_type: str = "trade.execution", payload: dict | None = None):
+    message = {
+        "event_id": str(uuid4()),
+        "trade_id": str(uuid4()),
+        "event_type": event_type,
+        "sequence_number": 1,
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
+        "correlation_id": str(uuid4()),
+        "payload": payload or {},
+    }
+    return SimpleNamespace(
+        topic=event_type,
+        partition=0,
+        offset=4,
+        value=json.dumps(message).encode("utf-8"),
+    )
+
+
+class ConsumerStub:
+    def __init__(self):
+        self.committed = []
+        self.seeks = []
+        self.paused = []
+
+    def commit(self, offsets=None):
+        self.committed.append(offsets)
+
+    def seek(self, partition, offset):
+        self.seeks.append((partition, offset))
+
+    def pause(self, partition):
+        self.paused.append(partition)
+
+
+def test_retry_delay_grows_exponentially_and_is_capped() -> None:
+    assert [worker._retry_delay(attempt) for attempt in range(1, 7)] == [1, 2, 4, 8, 16, 30]
+
+
+def test_unexpected_processing_error_is_dead_lettered_after_bounded_attempts(monkeypatch) -> None:
+    monkeypatch.setattr(worker, "settings", replace(worker.settings, kafka_max_retries=3))
+    monkeypatch.setattr(worker.SessionLocal, "begin", lambda: nullcontext(object()))
+    monkeypatch.setattr(
+        worker, "process_event", lambda *_: (_ for _ in ()).throw(RuntimeError("bug"))
+    )
+    dead_letters = []
+    monkeypatch.setattr(
+        worker,
+        "send_dead_letter",
+        lambda producer, message, reason, **kwargs: dead_letters.append((message, reason, kwargs)),
+    )
+    record = _record()
+    consumer = ConsumerStub()
+    retries = {}
+    paused_until = {}
+
+    assert not worker.handle_consumer_record(record, consumer, object(), retries, paused_until)
+    assert not worker.handle_consumer_record(record, consumer, object(), retries, paused_until)
+    assert worker.handle_consumer_record(record, consumer, object(), retries, paused_until)
+
+    assert len(dead_letters) == 1
+    assert dead_letters[0][2]["source"]["offset"] == record.offset
+    assert len(consumer.committed) == 1
+    assert not retries
+
+
+def test_database_outage_retries_without_dead_lettering_even_past_limit(monkeypatch) -> None:
+    monkeypatch.setattr(worker, "settings", replace(worker.settings, kafka_max_retries=2))
+    monkeypatch.setattr(worker.SessionLocal, "begin", lambda: nullcontext(object()))
+
+    def database_down(*_):
+        from sqlalchemy.exc import OperationalError
+
+        raise OperationalError("query", {}, OSError("database unavailable"))
+
+    monkeypatch.setattr(worker, "process_event", database_down)
+    dead_letters = []
+    monkeypatch.setattr(
+        worker, "send_dead_letter", lambda *args, **kwargs: dead_letters.append(args)
+    )
+    record = _record()
+    consumer = ConsumerStub()
+    retries = {}
+    paused_until = {}
+
+    for _ in range(5):
+        assert not worker.handle_consumer_record(record, consumer, object(), retries, paused_until)
+
+    assert not dead_letters
+    assert not consumer.committed
+    assert retries[(record.topic, record.partition, record.offset)] == 5
+    assert consumer.seeks[-1][1] == record.offset
+
+
+def test_null_instruction_version_is_dead_lettered_and_offset_is_committed(monkeypatch) -> None:
+    record = _record("settlement.instructions", {"version": None})
+    consumer = ConsumerStub()
+    dead_letters = []
+    monkeypatch.setattr(
+        worker,
+        "send_dead_letter",
+        lambda producer, message, reason, **kwargs: dead_letters.append((message, reason, kwargs)),
+    )
+
+    assert worker.handle_consumer_record(record, consumer, object(), {}, {})
+    assert dead_letters
+    assert "positive integer" in dead_letters[0][1]
+    assert len(consumer.committed) == 1
+
+
+def test_dlq_publish_failure_does_not_commit_malformed_record(monkeypatch) -> None:
+    record = SimpleNamespace(
+        topic="trade.execution",
+        partition=0,
+        offset=9,
+        value=b"not-json",
+    )
+    consumer = ConsumerStub()
+    monkeypatch.setattr(
+        worker,
+        "send_dead_letter",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ConnectionError("broker unavailable")),
+    )
+
+    assert not worker.handle_consumer_record(record, consumer, object(), {}, {})
+    assert not consumer.committed
+    assert consumer.seeks[-1][1] == record.offset
