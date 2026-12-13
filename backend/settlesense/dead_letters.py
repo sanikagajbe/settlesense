@@ -6,16 +6,25 @@ import argparse
 import json
 import sys
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from kafka import KafkaConsumer
 from kafka.structs import TopicPartition
 from pydantic import ValidationError
+from sqlalchemy import select
 
 from settlesense.config import settings
+from settlesense.database import SessionLocal
 from settlesense.kafka_io import create_producer, send
+from settlesense.models import OutboxEvent
 from settlesense.schemas import EventEnvelope
-from settlesense.topics import DEAD_LETTER_TOPIC, TOPIC_BY_EVENT_TYPE
+from settlesense.topics import (
+    DEAD_LETTER_TOPIC,
+    LEGACY_TOPIC_BY_EVENT_TYPE,
+    TOPIC_BY_EVENT_TYPE,
+    topic_for_event_type,
+)
 
 
 def _consumer() -> KafkaConsumer:
@@ -77,9 +86,10 @@ def _validated_original(value: dict[str, Any]) -> tuple[EventEnvelope, str]:
         raise ValueError(f"No destination topic is configured for {envelope.event_type!r}")
     source = value.get("source")
     source_topic = source.get("topic") if isinstance(source, dict) else None
-    if source_topic and source_topic != topic:
+    allowed_source_topics = {topic, LEGACY_TOPIC_BY_EVENT_TYPE[envelope.event_type]}
+    if source_topic and source_topic not in allowed_source_topics:
         raise ValueError("Dead-letter source topic does not match the event type destination")
-    return envelope, topic
+    return envelope, topic_for_event_type(envelope.event_type, source_topic)
 
 
 def read_dead_letter_at(
@@ -111,11 +121,32 @@ def replay_dead_letter(partition: int, offset: int) -> dict[str, str]:
     """Redrive the original event unchanged; the event ID makes repeats idempotent."""
     dead_letter = read_dead_letter_at(partition, offset)
     envelope, topic = _validated_original(dead_letter)
+    source = dead_letter.get("source")
+    outbox_event_id = source.get("event_id") if isinstance(source, dict) else None
+    if isinstance(source, dict) and source.get("kind") == "outbox":
+        if outbox_event_id != str(envelope.event_id):
+            raise ValueError("Outbox dead-letter event ID does not match its original envelope")
+        with SessionLocal() as session:
+            outbox_row = session.scalar(
+                select(OutboxEvent).where(OutboxEvent.event_id == outbox_event_id)
+            )
+            if outbox_row is None or outbox_row.message.get("event_id") != outbox_event_id:
+                raise ValueError("The source outbox row for this dead letter was not found")
     producer = create_producer()
     try:
         send(producer, topic, str(envelope.trade_id), dead_letter["original"])
     finally:
         producer.close()
+    if isinstance(source, dict) and source.get("kind") == "outbox":
+        with SessionLocal.begin() as session:
+            outbox_row = session.scalar(
+                select(OutboxEvent).where(OutboxEvent.event_id == outbox_event_id).with_for_update()
+            )
+            if outbox_row is None:
+                raise ValueError("The source outbox row disappeared after replay")
+            outbox_row.status = "published"
+            outbox_row.published_at = datetime.now(timezone.utc)
+            outbox_row.last_error = None
     return {"event_id": str(envelope.event_id), "topic": topic}
 
 

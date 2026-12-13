@@ -25,7 +25,18 @@ jobs:
       - run: python -m pip install -e ".[dev,ml]"
       - run: python -m ruff check .
       - run: python -m ruff format --check .
-      - run: python -m pytest
+      - name: Start PostgreSQL and Redpanda
+        run: docker compose -f infrastructure/docker-compose.yml up -d --wait
+      - name: Create isolated integration database
+        run: docker compose -f infrastructure/docker-compose.yml exec -T postgres psql -U settlesense -d settlesense -c "CREATE DATABASE settlesense_integration"
+      - name: Run unit and integration tests
+        env:
+          DATABASE_URL: postgresql+psycopg://settlesense:change-me@localhost:5432/settlesense_integration
+          KAFKA_BOOTSTRAP_SERVERS: localhost:19092
+          SETTLESENSE_INTEGRATION: "1"
+          SETTLESENSE_RESTART_BROKER: "1"
+          SETTLESENSE_TEST_DATABASE_URL: postgresql+psycopg://settlesense:change-me@localhost:5432/settlesense_integration
+        run: python -m pytest
 
   frontend:
     name: Frontend typecheck and build

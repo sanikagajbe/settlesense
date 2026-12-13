@@ -17,15 +17,16 @@ from settlesense.schemas import EventEnvelope
 
 def process_event(session: Session, event: EventEnvelope) -> bool:
     """Persist one event; return False when its event ID was already processed."""
-    event_id = str(event.event_id)
     trade_id = str(event.trade_id)
     correlation_id = str(event.correlation_id)
-    if session.get(TradeEvent, event_id) is not None:
-        return False
-
-    trade = session.get(Trade, trade_id)
+    # Lock the trade row before checking deduplication or updating status. This
+    # serializes duplicate and out-of-order deliveries across consumer threads.
+    trade = session.scalar(select(Trade).where(Trade.id == trade_id).with_for_update())
     if trade is None:
         raise ValueError(f"Event references unknown trade {trade_id}")
+    event_id = str(event.event_id)
+    if session.get(TradeEvent, event_id) is not None:
+        return False
 
     session.add(
         TradeEvent(

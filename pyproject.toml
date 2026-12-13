@@ -57,3 +57,4 @@ select = ["E", "F", "I", "UP", "B"]
 testpaths = ["backend/tests", "ml/tests", "simulator/tests"]
 python_files = ["test_*.py"]
 addopts = "-ra"
+markers = ["integration: requires dedicated PostgreSQL and Redpanda services"]

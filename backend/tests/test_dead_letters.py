@@ -6,6 +6,7 @@ import pytest
 from settlesense import dead_letters
 from settlesense.dead_letters import _validated_original
 from settlesense.schemas import EventEnvelope
+from settlesense.topics import LIFECYCLE_TOPIC
 
 
 def _event(event_type: str = "trade.execution", payload: dict | None = None) -> dict:
@@ -29,6 +30,13 @@ def test_dead_letter_replay_preserves_original_event_id_and_topic() -> None:
 
     assert str(envelope.event_id) == original["event_id"]
     assert topic == "settlement.instructions"
+
+
+def test_new_dead_letter_replay_routes_to_shared_lifecycle_topic() -> None:
+    envelope, topic = _validated_original({"original": _event("trade.execution")})
+
+    assert envelope.event_type == "trade.execution"
+    assert topic == LIFECYCLE_TOPIC
 
 
 def test_dead_letter_replay_rejects_malformed_version() -> None:

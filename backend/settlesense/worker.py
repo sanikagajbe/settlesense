@@ -10,12 +10,13 @@ from kafka.admin import KafkaAdminClient, NewTopic
 from kafka.errors import KafkaError
 from kafka.structs import OffsetAndMetadata, TopicPartition
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.exc import (
     DisconnectionError,
     OperationalError,
 )
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
+from sqlalchemy.orm import aliased
 
 from settlesense.config import settings
 from settlesense.database import SessionLocal
@@ -24,7 +25,7 @@ from settlesense.kafka_io import create_producer, send, send_dead_letter
 from settlesense.logging_utils import JsonLogFormatter
 from settlesense.models import OutboxEvent, WorkerHealth
 from settlesense.schemas import EventEnvelope
-from settlesense.topics import ALL_TOPICS, CONSUMER_TOPICS
+from settlesense.topics import ALL_TOPICS, CONSUMER_TOPICS, LIFECYCLE_PARTITIONS, LIFECYCLE_TOPIC
 
 logger = logging.getLogger("settlesense.worker")
 WORKER_NAME = "settlesense-worker"
@@ -74,7 +75,11 @@ def ensure_topics(enabled: bool | None = None) -> None:
     try:
         existing = set(admin.list_topics())
         missing = [
-            NewTopic(name, num_partitions=1, replication_factor=1)
+            NewTopic(
+                name,
+                num_partitions=LIFECYCLE_PARTITIONS if name == LIFECYCLE_TOPIC else 1,
+                replication_factor=1,
+            )
             for name in ALL_TOPICS
             if name not in existing
         ]
@@ -93,18 +98,38 @@ def ensure_topics(enabled: bool | None = None) -> None:
 def publish_outbox_batch(producer, batch_size: int = 50) -> int:
     """Publish pending outbox records; retry transient failures with bounded backoff."""
     published = 0
-    now = datetime.now(timezone.utc)
     with SessionLocal() as session:
-        rows = list(
-            session.scalars(
+        processed = 0
+        while processed < batch_size:
+            now = datetime.now(timezone.utc)
+            earlier_event = aliased(OutboxEvent)
+            has_unpublished_predecessor = exists(
+                select(earlier_event.id).where(
+                    earlier_event.message["trade_id"].as_string()
+                    == OutboxEvent.message["trade_id"].as_string(),
+                    earlier_event.message["sequence_number"].as_integer()
+                    < OutboxEvent.message["sequence_number"].as_integer(),
+                    earlier_event.status != "published",
+                )
+            )
+            row = session.scalar(
                 select(OutboxEvent)
-                .where(OutboxEvent.status == "pending", OutboxEvent.next_attempt_at <= now)
-                .order_by(OutboxEvent.id)
-                .limit(batch_size)
+                .where(
+                    OutboxEvent.status == "pending",
+                    OutboxEvent.next_attempt_at <= now,
+                    ~has_unpublished_predecessor,
+                )
+                .order_by(
+                    OutboxEvent.message["trade_id"].as_string(),
+                    OutboxEvent.message["sequence_number"].as_integer(),
+                    OutboxEvent.id,
+                )
+                .limit(1)
                 .with_for_update(skip_locked=True)
             )
-        )
-        for row in rows:
+            if row is None:
+                break
+            processed += 1
             try:
                 send(producer, row.topic, row.message["trade_id"], row.message)
                 row.status = "published"
@@ -132,6 +157,7 @@ def publish_outbox_batch(producer, batch_size: int = 50) -> int:
                     "outbox_publish_failed",
                     extra={"event_id": row.event_id, "attempt": row.attempts},
                 )
+            session.flush()
         session.commit()
     return published
 

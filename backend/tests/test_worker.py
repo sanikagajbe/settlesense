@@ -9,6 +9,7 @@ from kafka.structs import OffsetAndMetadata, TopicPartition
 
 from settlesense import worker
 from settlesense.models import OutboxEvent
+from settlesense.topics import LIFECYCLE_PARTITIONS, LIFECYCLE_TOPIC
 
 
 def _create_outbox(test_session, *, attempts: int = 0) -> int:
@@ -89,7 +90,7 @@ def test_consumer_commits_only_the_processed_partition_record() -> None:
 
 
 def test_worker_bootstrap_creates_all_event_and_dead_letter_topics(monkeypatch) -> None:
-    created = []
+    created = {}
 
     class AdminStub:
         def __init__(self, **kwargs):
@@ -99,7 +100,7 @@ def test_worker_bootstrap_creates_all_event_and_dead_letter_topics(monkeypatch) 
             return self.topics
 
         def create_topics(self, topics, **kwargs):
-            created.extend(topic.name for topic in topics)
+            created.update({topic.name: topic.num_partitions for topic in topics})
             self.topics.update(created)
 
         def close(self):
@@ -109,6 +110,42 @@ def test_worker_bootstrap_creates_all_event_and_dead_letter_topics(monkeypatch) 
     worker.ensure_topics(enabled=True)
 
     assert set(created) == set(worker.ALL_TOPICS)
+    assert created[LIFECYCLE_TOPIC] == LIFECYCLE_PARTITIONS
+    assert all(partitions == 1 for topic, partitions in created.items() if topic != LIFECYCLE_TOPIC)
+
+
+def test_outbox_publishes_each_trade_in_sequence_order(client, monkeypatch) -> None:
+    _, test_session = client
+    trade_id = str(uuid4())
+    now = datetime.now(timezone.utc) - timedelta(minutes=1)
+    with test_session.begin() as session:
+        for sequence in (3, 1, 2):
+            session.add(
+                OutboxEvent(
+                    event_id=str(uuid4()),
+                    topic=LIFECYCLE_TOPIC,
+                    message={
+                        "event_id": str(uuid4()),
+                        "trade_id": trade_id,
+                        "sequence_number": sequence,
+                    },
+                    status="pending",
+                    attempts=0,
+                    next_attempt_at=now,
+                )
+            )
+    monkeypatch.setattr(worker, "SessionLocal", test_session)
+    sent_sequences = []
+    monkeypatch.setattr(
+        worker,
+        "send",
+        lambda producer, topic, key, message: sent_sequences.append(message["sequence_number"]),
+    )
+
+    published = worker.publish_outbox_batch(producer=object(), batch_size=3)
+
+    assert published == 3
+    assert sent_sequences == [1, 2, 3]
 
 
 def _record(event_type: str = "trade.execution", payload: dict | None = None):
